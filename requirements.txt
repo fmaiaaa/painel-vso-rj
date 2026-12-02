@@ -1,0 +1,4 @@
+streamlit
+simple-salesforce
+pandas
+tzdata
