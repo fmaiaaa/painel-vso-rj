@@ -119,15 +119,8 @@ def rates(table):
 
 
 def render_vso():
-    st.markdown("""
-    <style>
-    .stApp {background:#f5f8fc;color:#17304c}
-    .block-container {max-width:1380px;padding-top:3rem}
-    h1,h2,h3 {color:#103d73}
-    [data-testid="stMetric"] {background:white;border:1px solid #dbe4ef;
-      border-top:4px solid #145da6;border-radius:12px;padding:1rem}
-    [data-testid="stMetricValue"] {color:#103d73;font-weight:650}
-    </style>""", unsafe_allow_html=True)
+    from ficha_design import ficha_header
+    ficha_header()
     st.title("Vendas sobre oferta")
     day = datetime.now(ZoneInfo("America/Sao_Paulo")).date()
     st.caption(f"Direcional · Rio de Janeiro · Contratos gerados até {day:%d/%m/%Y}")
