@@ -1,6 +1,10 @@
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 import os
+import hashlib
+import json
+import unicodedata
+from pathlib import Path
 
 import pandas as pd
 import streamlit as st
@@ -24,10 +28,15 @@ def load_vso(day):
                     security_token=config["TOKEN"], domain=config.get("DOMAIN", "login"))
     endpoint = "analytics/reports/00O3Z000005ZsPmUAK"
     fields = ["Opportunity.Empreendimento__c.Name", "Opportunity.ContratoGeradoEm__c"]
-    counts = {}
+    channels = json.loads(Path(__file__).with_name("canais.json").read_text())
+    stock = {}
+    sales = []
+    hierarchy = ["Opportunity.Gerente_regional__c", "Opportunity.Gerente_de_vendas__c"]
 
-    def project(name):
-        return counts.setdefault(name, [0] * 5)
+    def key(cell):
+        name = str(cell.get("value") or "")
+        normalized = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode()
+        return hashlib.sha256(" ".join(normalized.upper().split()).encode()).hexdigest()
 
     try:
         statuses = ", ".join(f"'{status}'" for status in STATUS)
@@ -36,10 +45,16 @@ def load_vso(day):
                  "AND Empreendimento__r.UnidadeDeNegocio__c='Direcional' "
                  f"AND StatusUnidade__c IN ({statuses}) GROUP BY Empreendimento__r.Name")
         for row in sf.query_all(query)["records"]:
-            project(row["Name"])[0] = row["quantidade"]
+            stock[row["Name"]] = row["quantidade"]
+        regions = {}
+        for row in sf.query_all("SELECT Name, Regiao__c, CidadeObra__c, Cidade__c FROM Empreendimento__c WHERE Regional__c='RJ' AND UnidadeDeNegocio__c='Direcional'")["records"]:
+            city = row["CidadeObra__c"] or row["Cidade__c"]
+            region = row["Regiao__c"] or (f"Município · {city.strip().title()}" if city else "Sem região cadastrada")
+            regions.setdefault(row["Name"], set()).add(region)
         meta = sf.restful(endpoint + "/describe")["reportMetadata"]
         if meta["standardDateFilter"]["column"] != fields[1]:
             raise ValueError("Confira a data de referência do relatório de vendas.")
+        meta["detailColumns"] = list(dict.fromkeys(meta["detailColumns"] + hierarchy))
         start = day - timedelta(days=119)
         while start <= day:
             end = min(start + timedelta(days=29), day)
@@ -70,32 +85,71 @@ def load_vso(day):
             for row in rows:
                 name, contract_date = [row["dataCells"][meta["detailColumns"].index(f)] for f in fields]
                 age = (day - pd.Timestamp(contract_date["value"]).date()).days
-                values = project(name["label"] if name["value"] else "Sem empreendimento")
-                for i, window in enumerate(WINDOWS, 1):
-                    if 0 <= age < window:
-                        values[i] += 1
+                regional, manager = [row["dataCells"][meta["detailColumns"].index(f)] for f in hierarchy]
+                channel = "Fora do cadastro selecionado"
+                if key(manager) in channels["IMOB"]:
+                    channel = "IMOB"
+                elif key(regional) in channels["DV RJ"]:
+                    channel = "DV RJ"
+                sales.append((name["label"] if name["value"] else "Sem empreendimento", channel, age))
             start = end + timedelta(days=1)
     finally:
         sf.session.close()
-    return pd.DataFrame.from_dict(counts, orient="index", columns=["Estoque"] + [f"Vendas {w}d" for w in WINDOWS]).rename_axis("Empreendimento").sort_index()
+    transactions = pd.DataFrame(sales, columns=["Empreendimento", "Canal", "Idade"])
+    projects = sorted(set(stock) | set(transactions["Empreendimento"]))
+    inventory = pd.DataFrame(index=pd.Index(projects, name="Empreendimento"))
+    inventory["Estoque"] = [stock.get(name, 0) for name in projects]
+    inventory["Região"] = [" / ".join(sorted(regions.get(name, {"Sem região cadastrada"}))) for name in projects]
+    return inventory, transactions
+
+
+def rates(table):
+    table = table.copy()
+    for w in WINDOWS:
+        sales = table[f"Vendas {w}d"]
+        denominator = sales + table["Estoque"]
+        table[f"VSO {w}d"] = 100 * sales / denominator.where(denominator > 0)
+    return table
 
 
 def render_vso():
-    st.title("VSO por empreendimento")
+    st.markdown("""
+    <style>
+    .stApp {background:#f5f8fc;color:#17304c}
+    .block-container {max-width:1380px;padding-top:3rem}
+    h1,h2,h3 {color:#103d73}
+    [data-testid="stMetric"] {background:white;border:1px solid #dbe4ef;
+      border-top:4px solid #145da6;border-radius:12px;padding:1rem}
+    [data-testid="stMetricValue"] {color:#103d73;font-weight:650}
+    </style>""", unsafe_allow_html=True)
+    st.title("Vendas sobre oferta")
     day = datetime.now(ZoneInfo("America/Sao_Paulo")).date()
-    st.caption(f"Direcional RJ · Períodos encerrados em {day:%d/%m/%Y}, incluindo o dia atual. Estoque atual nos quatro períodos.")
+    st.caption(f"Direcional · Rio de Janeiro · Contratos gerados até {day:%d/%m/%Y}")
     if st.button("Atualizar vendas e estoque"):
         load_vso.clear()
-    data = load_vso(day).copy()
-    selected = st.multiselect("Empreendimento", data.index)
-    if selected:
-        data = data.loc[selected]
-    data.loc["Total da seleção"] = data.sum()
+    inventory, transactions = load_vso(day)
+    left, right = st.columns([1, 2])
+    channel = left.selectbox("Canal comercial", ["Todos", "DV RJ", "IMOB", "Fora do cadastro selecionado"])
+    selected = right.multiselect("Empreendimento", inventory.index)
+    data = inventory.loc[selected].copy() if selected else inventory.copy()
+    if channel != "Todos":
+        transactions = transactions[transactions["Canal"] == channel]
     for w in WINDOWS:
-        sales = data[f"Vendas {w}d"]
-        denominator = sales + data["Estoque"]
-        data[f"VSO {w}d"] = 100 * sales / denominator.where(denominator > 0)
+        volumes = transactions.loc[transactions["Idade"].between(0, w - 1), "Empreendimento"].value_counts()
+        data[f"Vendas {w}d"] = volumes.reindex(data.index, fill_value=0).astype(int)
+    volumes = data.drop(columns="Região")
+    total = rates(volumes.sum().to_frame().T).iloc[0]
+    st.subheader("VSO geral")
+    st.caption("O canal filtra as vendas. O estoque é compartilhado e considera todos os empreendimentos selecionados.")
+    for col, w in zip(st.columns(4), WINDOWS):
+        value = total[f"VSO {w}d"]
+        col.metric(f"{w} dias", "—" if pd.isna(value) else f"{value:.2f}%".replace(".", ","))
     columns = ["Estoque"] + [f"VSO {w}d" for w in WINDOWS] + [f"Vendas {w}d" for w in WINDOWS]
-    st.dataframe(data[columns], use_container_width=True, column_config={
-        f"VSO {w}d": st.column_config.NumberColumn(format="%.2f%%") for w in WINDOWS})
-    st.caption("VSO = vendas por contrato gerado no período ÷ (vendas no período + estoque atual). Estoque inclui " + ", ".join(STATUS) + ". Sem vendas e sem estoque, o VSO fica em branco.")
+    for title, table in [("VSO por região", data.groupby("Região").sum(numeric_only=True)),
+                         ("VSO por empreendimento", volumes)]:
+        st.subheader(title)
+        if title == "VSO por região":
+            st.caption("Quando o cadastro de região está vazio, o agrupamento usa o município do empreendimento.")
+        st.dataframe(rates(table)[columns], width="stretch", column_config={
+            f"VSO {w}d": st.column_config.NumberColumn(format="%.2f%%") for w in WINDOWS})
+    st.caption("VSO = vendas ÷ (vendas + estoque atual). Status de estoque: " + ", ".join(STATUS) + ".")
