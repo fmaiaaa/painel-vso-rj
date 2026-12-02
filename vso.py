@@ -33,6 +33,8 @@ def load_vso(day):
     sales = []
     hierarchy = ["Opportunity.Gerente_regional__c", "Opportunity.Gerente_de_vendas__c"]
 
+    sale_flags = ["Opportunity.Termo_de_reserva__c", "Opportunity.Venda_Futura__c"]
+
     def key(cell):
         name = str(cell.get("value") or "")
         normalized = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode()
@@ -54,7 +56,7 @@ def load_vso(day):
         meta = sf.restful(endpoint + "/describe")["reportMetadata"]
         if meta["standardDateFilter"]["column"] != fields[1]:
             raise ValueError("Confira a data de referência do relatório de vendas.")
-        meta["detailColumns"] = list(dict.fromkeys(meta["detailColumns"] + hierarchy))
+        meta["detailColumns"] = list(dict.fromkeys(meta["detailColumns"] + hierarchy + sale_flags))
         start = day - timedelta(days=119)
         while start <= day:
             end = min(start + timedelta(days=29), day)
@@ -91,11 +93,15 @@ def load_vso(day):
                     channel = "IMOB"
                 elif key(regional) in channels["DV RJ"]:
                     channel = "DV RJ"
-                sales.append((name["label"] if name["value"] else "Sem empreendimento", channel, age))
+                flags = []
+                for field in sale_flags:
+                    raw = row["dataCells"][meta["detailColumns"].index(field)]["value"]
+                    flags.append(str(raw).strip().lower() in {"true", "1", "sim"})
+                sales.append((name["label"] if name["value"] else "Sem empreendimento", channel, age, *flags))
             start = end + timedelta(days=1)
     finally:
         sf.session.close()
-    transactions = pd.DataFrame(sales, columns=["Empreendimento", "Canal", "Idade"])
+    transactions = pd.DataFrame(sales, columns=["Empreendimento", "Canal", "Idade", "Venda facilitada", "Venda futura"])
     projects = sorted(set(stock) | set(transactions["Empreendimento"]))
     inventory = pd.DataFrame(index=pd.Index(projects, name="Empreendimento"))
     inventory["Estoque"] = [stock.get(name, 0) for name in projects]
@@ -128,8 +134,9 @@ def render_vso():
     if st.button("Atualizar vendas e estoque"):
         load_vso.clear()
     inventory, transactions = load_vso(day)
-    left, right = st.columns([1, 2])
+    left, middle, right = st.columns([1, 1, 2])
     channel = left.selectbox("Canal comercial", ["Todos", "DV RJ", "IMOB", "Fora do cadastro selecionado"])
+    sale_type = middle.selectbox("Tipo de venda", ["Todas", "Venda facilitada", "Venda futura"])
     selected = right.multiselect("Empreendimento", inventory.index)
     data = inventory.loc[selected].copy() if selected else inventory.copy()
     if channel != "Todos":
@@ -140,7 +147,7 @@ def render_vso():
     volumes = data.drop(columns="Região")
     total = rates(volumes.sum().to_frame().T).iloc[0]
     st.subheader("VSO geral")
-    st.caption("O canal filtra as vendas. O estoque é compartilhado e considera todos os empreendimentos selecionados.")
+    st.caption("Canal e tipo filtram as vendas. O estoque é compartilhado e considera todos os empreendimentos selecionados.")
     for col, w in zip(st.columns(4), WINDOWS):
         value = total[f"VSO {w}d"]
         col.metric(f"{w} dias", "—" if pd.isna(value) else f"{value:.2f}%".replace(".", ","))
