@@ -141,6 +141,8 @@ def render_vso():
     data = inventory.loc[selected].copy() if selected else inventory.copy()
     if channel != "Todos":
         transactions = transactions[transactions["Canal"] == channel]
+    if sale_type != "Todas":
+        transactions = transactions.loc[transactions[sale_type].eq(True)]
     for w in WINDOWS:
         volumes = transactions.loc[transactions["Idade"].between(0, w - 1), "Empreendimento"].value_counts()
         data[f"Vendas {w}d"] = volumes.reindex(data.index, fill_value=0).astype(int)
